@@ -1,0 +1,52 @@
+# === Entornos virtuales y Python ===
+venv/
+.venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# === Secretos y credenciales ===
+.env
+.env.*
+!.env.example
+
+# === Jupyter ===
+.ipynb_checkpoints/
+*/.ipynb_checkpoints/
+
+# === Pesos de modelos grandes (>100 MB, límite de GitHub) y checkpoints ===
+# Carpetas de modelos entrenados/empaquetados y checkpoints
+**/checkpoints_*/
+**/modelo_exportado_*/
+**/modelo_exportado_*.zip
+proyecto_sentimiento_cripto/motor/modelos/
+
+# Extensiones binarias de pesos de modelos ML/DL
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.h5
+*.zip
+
+# === Cachés pesadas de HuggingFace / Torch ===
+.cache/
+wandb/
+mlruns/
+
+# === Sistema operativo e IDEs ===
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

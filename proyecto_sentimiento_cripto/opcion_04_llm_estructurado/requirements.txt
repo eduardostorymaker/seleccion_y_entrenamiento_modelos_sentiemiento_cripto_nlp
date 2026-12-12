@@ -1,0 +1,19 @@
+# Base y métricas
+pandas>=2.1
+numpy>=1.26
+scikit-learn>=1.4
+matplotlib>=3.8
+seaborn>=0.13
+python-dotenv>=1.0
+pydantic>=2.7
+
+# Notebook 1 y 2: FinBERT, XLM-RoBERTa, CryptoBERT y traductores (CPU)
+torch>=2.2
+transformers>=4.44
+sentencepiece>=0.2
+sacremoses>=0.1
+argostranslate>=1.9
+deep-translator>=1.11
+
+# Notebook 3: API de Gemini
+google-genai>=1.0
