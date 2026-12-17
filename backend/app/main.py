@@ -21,6 +21,12 @@ if str(MOTOR_DIR) not in sys.path:
     sys.path.insert(0, str(MOTOR_DIR))
 
 from app.data_provider import DatasetSimuladoProvider, VENTANAS_DELTA
+from app.db_provider import (
+    PostgresNewsProvider,
+    PostgresPriceProvider,
+    PostgresSyncService,
+    crear_pool_postgres,
+)
 from app.price_provider import PARES_USDT, PreciosParquetProvider
 from app.schemas import (
     FeedSegmentoResponse,
@@ -54,6 +60,8 @@ async def lifespan(_app: FastAPI):
             flush=True,
         )
     yield
+    if _pg_pool is not None:
+        _pg_pool.close()
 
 
 app = FastAPI(
@@ -76,9 +84,24 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Estado en memoria (singleton por proceso)
-provider = DatasetSimuladoProvider(DATA_CSV)
-price_provider = PreciosParquetProvider(BACKEND_DIR / "data" / "precios")
+# Estado en memoria (singleton por proceso): usa PostgreSQL si DATABASE_URL está definida, o Parquet local como respaldo
+_DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+_pg_pool = None
+sync_service: PostgresSyncService | None = None
+
+if _DATABASE_URL:
+    _pg_pool = crear_pool_postgres(_DATABASE_URL)
+    provider = PostgresNewsProvider(_pg_pool)
+    price_provider = PostgresPriceProvider(_pg_pool)
+    sync_service = PostgresSyncService(_pg_pool)
+    FUENTE_DATOS = "postgresql"
+    print("[Startup] Proveedor de datos activo: PostgreSQL (Cloud SQL / DATABASE_URL)", flush=True)
+else:
+    provider = DatasetSimuladoProvider(DATA_CSV)
+    price_provider = PreciosParquetProvider(BACKEND_DIR / "data" / "precios")
+    FUENTE_DATOS = "parquet"
+    print("[Startup] Proveedor de datos activo: Parquet local (DATABASE_URL no definida)", flush=True)
+
 _motor_instancia: MotorSentimientoCripto | None = None
 _cache_predicciones: dict[str, dict] = {}
 
@@ -146,15 +169,69 @@ def _construir_resumen_y_serie(df_eval: pd.DataFrame, bucket: str) -> tuple[Resu
 
 @app.get("/health", tags=["Sistema"])
 def health() -> dict:
-    """Verifica el estado del servicio, dataset cargado y estado del motor ensemble."""
+    """Verifica el estado del servicio, fuente de datos (PostgreSQL/Parquet) y estado del motor ensemble."""
     return {
         "status": "ok",
+        "fuente_datos": FUENTE_DATOS,
         "motor_cargado": _motor_instancia is not None,
         "device": str(_motor_instancia.device) if _motor_instancia is not None else os.getenv("MOTOR_DEVICE", "auto"),
         "modelos_dir": str(MOTOR_DIR / "modelos"),
         "cache_predicciones_en_memoria": len(_cache_predicciones),
         "dataset": provider.metadata(),
     }
+
+
+@app.get("/api/v1/sync/status", tags=["Sincronización PostgreSQL"])
+def obtener_estado_sync() -> dict:
+    """Devuelve estado de noticias pendientes/analizadas, últimas fechas consultadas e historial."""
+    if sync_service is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Sincronización disponible solo cuando el backend está conectado a PostgreSQL (DATABASE_URL).",
+        )
+    return sync_service.obtener_estado_sync()
+
+
+@app.post("/api/v1/sync/actualizar-noticias", tags=["Sincronización PostgreSQL"])
+def actualizar_noticias_incrementales(
+    incluir_precios: bool = Query(
+        default=True,
+        description="Si es True, también actualiza las velas OHLCV nuevas desde Binance Public API.",
+    ),
+) -> dict:
+    """Consulta Google News RSS desde la última fecha registrada (inclusive) y hace UPSERT en estado pendiente."""
+    if sync_service is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Actualización incremental requiere PostgreSQL (DATABASE_URL).",
+        )
+    try:
+        return sync_service.actualizar_noticias_y_precios(incluir_precios=incluir_precios)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error actualizando noticias: {exc}") from exc
+
+
+@app.post("/api/v1/sync/analizar-pendientes", tags=["Sincronización PostgreSQL"])
+def analizar_noticias_pendientes(
+    limite: int = Query(
+        default=50,
+        ge=1,
+        le=300,
+        description="Cantidad máxima de noticias pendientes a analizar en este lote.",
+    ),
+    batch_size: int = Query(default=16, ge=1, le=64),
+) -> dict:
+    """Ejecuta el motor Ensemble sobre noticias pendientes en PostgreSQL y actualiza su sentimiento."""
+    if sync_service is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Análisis en lote requiere PostgreSQL (DATABASE_URL).",
+        )
+    try:
+        motor = obtener_motor()
+        return sync_service.analizar_pendientes(motor=motor, limite=limite, batch_size=batch_size)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error analizando pendientes: {exc}") from exc
 
 
 @app.post("/api/v1/motor/precargar", tags=["Motor Ensemble"])
@@ -445,3 +522,96 @@ def obtener_semaforo_cripto(
         tiempo_ms=round((time.perf_counter() - t0) * 1000.0, 1),
         activos=activos_out,
     )
+
+
+@app.get("/api/v1/dashboard", tags=["Dashboard Unificado"])
+def obtener_dashboard_unificado(
+    intervalo: IntervaloValido = Query(default="1M"),
+    fecha_inicio: str | None = Query(default=None),
+    fecha_fin: str | None = Query(default=None),
+    idioma: str | None = Query(default=None),
+) -> dict:
+    """Devuelve semáforo + series OHLCV de BTC, ETH y SOL en 1 sola petición HTTP (2 queries SQL)."""
+    t0 = time.perf_counter()
+    try:
+        if isinstance(provider, PostgresNewsProvider) and isinstance(price_provider, PostgresPriceProvider):
+            conteos, dt_ini, dt_fin = provider.resumen_por_activos(
+                intervalo=intervalo,
+                fecha_inicio=fecha_inicio,
+                fecha_fin=fecha_fin,
+                idioma=idioma,
+            )
+            ini_str = dt_ini.strftime("%Y-%m-%dT%H:%M:%SZ")
+            fin_str = dt_fin.strftime("%Y-%m-%dT%H:%M:%SZ")
+            precios_map = price_provider.consultar_precios_multi(
+                activos=("BTC", "ETH", "SOL"),
+                intervalo=intervalo,
+                fecha_inicio=ini_str,
+                fecha_fin=fin_str,
+            )
+            activos_out: list[dict] = []
+            for activo in ("BTC", "ETH", "SOL"):
+                c = conteos[activo]
+                tot = c["pos"] + c["neu"] + c["neg"]
+                resumen = ResumenSegmentoOut(
+                    total_noticias=tot,
+                    pos=c["pos"],
+                    neu=c["neu"],
+                    neg=c["neg"],
+                    pct_pos=round(c["pos"] / tot * 100.0, 2) if tot > 0 else 0.0,
+                    pct_neu=round(c["neu"] / tot * 100.0, 2) if tot > 0 else 0.0,
+                    pct_neg=round(c["neg"] / tot * 100.0, 2) if tot > 0 else 0.0,
+                    indice_sentimiento=round((c["pos"] - c["neg"]) / tot, 4) if tot > 0 else 0.0,
+                )
+                luz, etiqueta, motivo = _calcular_luz_semaforo(resumen)
+                pr = precios_map[activo]
+                activos_out.append(
+                    SemaforoActivoOut(
+                        activo_objetivo=activo,
+                        par=PARES_USDT[activo],
+                        luz=luz,
+                        etiqueta=etiqueta,
+                        motivo=motivo,
+                        resumen=resumen,
+                        precio_actual=pr["precio_actual"],
+                        cambio_pct=pr["cambio_pct"],
+                        precio_min=pr["precio_min"],
+                        precio_max=pr["precio_max"],
+                    ).model_dump()
+                )
+            return {
+                "semaforo": {
+                    "intervalo": intervalo,
+                    "fecha_inicio_utc": ini_str,
+                    "fecha_fin_utc": fin_str,
+                    "idioma": idioma.lower() if idioma else None,
+                    "evaluado_con_motor": False,
+                    "tiempo_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    "activos": activos_out,
+                },
+                "precios": precios_map,
+            }
+
+        # Respaldo Parquet local
+        sem = obtener_semaforo_cripto(
+            intervalo=intervalo,
+            fecha_inicio=fecha_inicio,
+            fecha_fin=fecha_fin,
+            idioma=idioma,
+            evaluar_con_motor=False,
+        )
+        precios_map = {
+            a: price_provider.consultar_precios(
+                activo_objetivo=a,
+                intervalo=intervalo,
+                fecha_inicio=sem.fecha_inicio_utc,
+                fecha_fin=sem.fecha_fin_utc,
+            )
+            for a in ("BTC", "ETH", "SOL")
+        }
+        return {
+            "semaforo": sem.model_dump(),
+            "precios": precios_map,
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

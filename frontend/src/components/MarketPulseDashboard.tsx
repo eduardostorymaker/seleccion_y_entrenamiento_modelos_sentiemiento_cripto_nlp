@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import {
   Activity,
   AlertTriangle,
@@ -10,6 +11,7 @@ import {
   CalendarRange,
   Clock,
   Cpu,
+  Database,
   ExternalLink,
   Newspaper,
   RotateCcw,
@@ -44,6 +46,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { SentimentGauge } from "@/components/SentimentGauge";
+import { PulseLogoSpinner } from "@/components/PulseLogoSpinner";
 import {
   API_BASE,
   api,
@@ -175,35 +178,43 @@ export function MarketPulseDashboard() {
     []
   );
 
-  const cargarTodo = useCallback(async () => {
-    setLoading(true);
-    await checkHealth();
-    const t0 = performance.now();
-    const fIniParam = intervalo === "custom" ? fechaInicio : "";
-    const fFinParam = fechaFin;
-    try {
-      const [s, pBtc, pEth, pSol] = await Promise.all([
-        api.semaforo(intervalo, idioma, false, fIniParam, fFinParam),
-        api.precios("BTC", intervalo, fIniParam, fFinParam),
-        api.precios("ETH", intervalo, fIniParam, fFinParam),
-        api.precios("SOL", intervalo, fIniParam, fFinParam),
-      ]);
-      setSemaforo(s);
-      setPreciosMap({ BTC: pBtc, ETH: pEth, SOL: pSol });
-      setLastQueryMs(s.tiempo_ms ?? Math.round(performance.now() - t0));
-      if (modalTipo) {
-        await cargarFeedActivo(activo, intervalo, idioma, fIniParam, fFinParam);
-      }
-    } catch (err) {
-      console.error("Error cargando dashboard:", err);
-    } finally {
-      setLoading(false);
-    }
-  }, [activo, cargarFeedActivo, checkHealth, fechaFin, fechaInicio, idioma, intervalo, modalTipo]);
+  useEffect(() => {
+    checkHealth();
+  }, [checkHealth]);
 
   useEffect(() => {
-    cargarTodo();
-  }, [cargarTodo]);
+    const controller = new AbortController();
+    let activoEnCurso = true;
+    const cargar = async () => {
+      setLoading(true);
+      const t0 = performance.now();
+      const fIniParam = intervalo === "custom" ? fechaInicio : "";
+      const fFinParam = intervalo === "custom" ? fechaFin : "";
+      try {
+        const dash = await api.dashboard(
+          intervalo,
+          idioma,
+          fIniParam,
+          fFinParam,
+          controller.signal
+        );
+        if (!activoEnCurso) return;
+        setSemaforo(dash.semaforo);
+        setPreciosMap(dash.precios);
+        setLastQueryMs(dash.semaforo.tiempo_ms ?? Math.round(performance.now() - t0));
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        console.error("Error cargando dashboard:", err);
+      } finally {
+        if (activoEnCurso) setLoading(false);
+      }
+    };
+    cargar();
+    return () => {
+      activoEnCurso = false;
+      controller.abort();
+    };
+  }, [fechaFin, fechaInicio, idioma, intervalo]);
 
   const abrirModal = (
     act: "BTC" | "ETH" | "SOL",
@@ -212,7 +223,8 @@ export function MarketPulseDashboard() {
     setActivo(act);
     setModalTipo(tipo);
     const fIniParam = intervalo === "custom" ? fechaInicio : "";
-    cargarFeedActivo(act, intervalo, idioma, fIniParam, fechaFin);
+    const fFinParam = intervalo === "custom" ? fechaFin : "";
+    cargarFeedActivo(act, intervalo, idioma, fIniParam, fFinParam);
   };
 
   const aplicarSegmentoCustom = () => {
@@ -358,6 +370,15 @@ export function MarketPulseDashboard() {
               </Badge>
             )}
 
+            <Link
+              href="/backoffice"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#5BC8C4]/45 bg-[#1D2F49]/80 px-3 py-1.5 text-xs font-semibold text-[#5BC8C4] transition hover:bg-[#5BC8C4] hover:text-[#0F1928]"
+              title="Abrir panel de sincronización y análisis de noticias"
+            >
+              <Database className="h-3.5 w-3.5" />
+              Backoffice
+            </Link>
+
             {/* Selector de Tema: Oficina (Dark) vs Sol (Light / Playa) */}
             <div className="flex rounded-xl border border-[var(--mp-border)] bg-[var(--mp-surface)] p-1">
               <button
@@ -398,20 +419,28 @@ export function MarketPulseDashboard() {
                 <span className="text-xs font-bold uppercase tracking-wider text-[var(--mp-muted)]">
                   Ventana:
                 </span>
-                <div className="flex flex-wrap gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   {INTERVALOS.map((iv) => (
                     <Button
                       key={iv}
                       size="xs"
                       variant={intervalo === iv ? "default" : "outline"}
                       onClick={() => {
+                        setFechaInicio("");
+                        setFechaFin("");
+                        setEventoActivo(null);
                         setIntervalo(iv);
-                        if (!fechaFin) setEventoActivo(null);
                       }}
                     >
                       {iv}
                     </Button>
                   ))}
+                  {intervalo === "custom" && (
+                    <Badge variant="neutral" className="ml-1">
+                      <CalendarRange className="h-3 w-3" />
+                      Rango de fechas personalizado
+                    </Badge>
+                  )}
                 </div>
               </div>
 
@@ -448,8 +477,14 @@ export function MarketPulseDashboard() {
                   onChange={(e) => setInputFin(e.target.value)}
                   className="h-8 rounded-xl border border-[var(--mp-border)] bg-[var(--mp-surface-alt)] px-2.5 text-xs text-[var(--mp-text)] outline-none focus:border-[#5BC8C4]"
                 />
-                <Button type="button" size="xs" variant="navy" onClick={aplicarSegmentoCustom}>
-                  Aplicar segmento
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="navy"
+                  onClick={aplicarSegmentoCustom}
+                  title="Aplica el rango manual seleccionado en los campos Desde y Hasta"
+                >
+                  Aplicar fechas manuales
                 </Button>
                 {(fechaFin || intervalo === "custom") && (
                   <Button type="button" size="xs" variant="outline" onClick={resetearATiempoReal}>
@@ -485,7 +520,22 @@ export function MarketPulseDashboard() {
         </Card>
 
         {/* === 3 FILAS VERTICALES: VELOCÍMETRO (IZQUIERDA) + GRÁFICA DE PRECIO USDT (DERECHA) === */}
-        <section className="flex flex-col gap-4">
+        <section className="relative flex flex-col gap-4">
+          {loading && !semaforo && (
+            <Card className="py-16">
+              <PulseLogoSpinner
+                tema={tema}
+                label="Cargando velocímetros de sentimiento y precios USDT..."
+              />
+            </Card>
+          )}
+          {loading && semaforo && (
+            <div className="pointer-events-none absolute inset-0 z-20 flex items-start justify-center rounded-2xl bg-[var(--mp-bg)]/55 pt-24 backdrop-blur-[2px]">
+              <div className="rounded-2xl border border-[var(--mp-border)] bg-[var(--mp-surface)]/95 px-6 py-4 shadow-xl">
+                <PulseLogoSpinner tema={tema} label="Actualizando ventana..." compact />
+              </div>
+            </div>
+          )}
           {semaforo?.activos.map((item) => {
             const isSelected = item.activo_objetivo === activo;
             const badgeVariant =
@@ -1006,9 +1056,13 @@ export function MarketPulseDashboard() {
 
             <div className="p-5">
               {modalLoading ? (
-                <p className="py-12 text-center text-xs text-[var(--mp-muted)]">
-                  Cargando datos de {activo}...
-                </p>
+                <div className="py-12">
+                  <PulseLogoSpinner
+                    tema={tema}
+                    label={`Cargando datos de ${NOMBRES_CRIPTO[activo]} (${activo})...`}
+                    compact
+                  />
+                </div>
               ) : modalTipo === "sentimiento" ? (
                 <div className="h-[320px] w-full">
                   <ResponsiveContainer width="100%" height="100%">

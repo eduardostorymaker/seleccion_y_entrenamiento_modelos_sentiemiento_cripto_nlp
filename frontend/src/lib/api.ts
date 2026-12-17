@@ -155,14 +155,85 @@ export interface PrediccionAutoResponse {
   resultados: PrediccionResponse[];
 }
 
-async function fetchJSON<T>(path: string, params?: Record<string, string | number | boolean | undefined>): Promise<T> {
+export interface SyncProceso {
+  proceso: string;
+  ultima_fecha_datos_utc: string | null;
+  ultima_ejecucion_utc: string | null;
+  ultimo_estado: string;
+  registros_nuevos: number;
+  registros_actualizados: number;
+  mensaje: string | null;
+}
+
+export interface SyncHistorialItem {
+  id: number;
+  tipo_operacion: string;
+  activo_objetivo: string;
+  fecha_desde_utc: string | null;
+  fecha_hasta_utc: string | null;
+  iniciado_en: string | null;
+  finalizado_en: string | null;
+  duracion_ms: number | null;
+  total_leidos: number;
+  total_insertados: number;
+  total_actualizados: number;
+  total_duplicados: number;
+  total_errores: number;
+  estado: string;
+  detalle: Record<string, unknown> | null;
+}
+
+export interface SyncStatusResponse {
+  base_datos: string;
+  total_analizadas: number;
+  total_pendientes: number;
+  total_errores: number;
+  ultima_noticia_utc: string | null;
+  procesos: SyncProceso[];
+  historial: SyncHistorialItem[];
+}
+
+export interface ActualizarNoticiasResponse {
+  status: string;
+  fecha_desde_utc: string;
+  fecha_hasta_utc: string;
+  total_leidos: number;
+  total_insertados: number;
+  total_duplicados: number;
+  descartadas_ner: number;
+  pendientes_por_analizar: number;
+  precios_actualizados: { "1h": number; "1m": number };
+  duracion_ms: number;
+}
+
+export interface AnalizarPendientesResponse {
+  status: string;
+  analizadas: number;
+  pendientes_restantes: number;
+  conteo_sentimientos?: { pos?: number; neu?: number; neg?: number };
+  duracion_ms: number;
+  ms_por_noticia?: number;
+  dispositivo: string;
+  mensaje?: string;
+}
+
+export interface DashboardResponse {
+  semaforo: SemaforoResponse;
+  precios: Record<string, PreciosResponse>;
+}
+
+async function fetchJSON<T>(
+  path: string,
+  params?: Record<string, string | number | boolean | undefined>,
+  signal?: AbortSignal
+): Promise<T> {
   const url = new URL(`${API_BASE}${path}`);
   if (params) {
     Object.entries(params).forEach(([k, v]) => {
       if (v !== undefined && v !== "") url.searchParams.set(k, String(v));
     });
   }
-  const res = await fetch(url.toString(), { cache: "no-store" });
+  const res = await fetch(url.toString(), { cache: "no-store", signal });
   if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
   return res.json() as Promise<T>;
 }
@@ -171,10 +242,29 @@ export const api = {
   health: () =>
     fetchJSON<{
       status: string;
+      fuente_datos?: string;
       motor_cargado: boolean;
       device: string;
-      dataset: { total_noticias: number };
+      dataset: { total_noticias: number; total_pendientes?: number };
     }>("/health"),
+
+  dashboard: (
+    intervalo: Intervalo,
+    idioma: string,
+    fechaInicio?: string,
+    fechaFin?: string,
+    signal?: AbortSignal
+  ) =>
+    fetchJSON<DashboardResponse>(
+      "/api/v1/dashboard",
+      {
+        intervalo,
+        idioma: idioma || undefined,
+        fecha_inicio: fechaInicio || undefined,
+        fecha_fin: fechaFin || undefined,
+      },
+      signal
+    ),
 
   semaforo: (
     intervalo: Intervalo,
@@ -240,5 +330,27 @@ export const api = {
     });
     if (!res.ok) throw new Error(await res.text());
     return res.json() as Promise<PrediccionAutoResponse>;
+  },
+
+  syncStatus: () => fetchJSON<SyncStatusResponse>("/api/v1/sync/status"),
+
+  actualizarNoticias: async (incluirPrecios: boolean = true): Promise<ActualizarNoticiasResponse> => {
+    const url = new URL(`${API_BASE}/api/v1/sync/actualizar-noticias`);
+    url.searchParams.set("incluir_precios", String(incluirPrecios));
+    const res = await fetch(url.toString(), { method: "POST" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    return res.json() as Promise<ActualizarNoticiasResponse>;
+  },
+
+  analizarPendientes: async (
+    limite: number = 50,
+    batchSize: number = 16
+  ): Promise<AnalizarPendientesResponse> => {
+    const url = new URL(`${API_BASE}/api/v1/sync/analizar-pendientes`);
+    url.searchParams.set("limite", String(limite));
+    url.searchParams.set("batch_size", String(batchSize));
+    const res = await fetch(url.toString(), { method: "POST" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    return res.json() as Promise<AnalizarPendientesResponse>;
   },
 };

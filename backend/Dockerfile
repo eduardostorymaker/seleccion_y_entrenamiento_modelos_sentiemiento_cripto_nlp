@@ -26,8 +26,9 @@ RUN grep -v -E '^\s*torch(\b|[>=<])' requirements.txt > requirements-no-torch.tx
     && pip install --no-cache-dir -r requirements-no-torch.txt \
     && pip install --no-cache-dir pyarrow
 
-# 3) Copiar código, datos Parquet y los 4 modelos offline
+# 3) Copiar código, esquema SQL, datos Parquet (respaldo) y los 4 modelos offline
 COPY app ./app
+COPY db ./db
 COPY data/noticias_google_news_ner.parquet ./data/noticias_google_news_ner.parquet
 COPY data/precios ./data/precios
 COPY motor ./motor

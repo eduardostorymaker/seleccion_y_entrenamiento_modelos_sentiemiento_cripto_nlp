@@ -12,6 +12,7 @@ services:
       - MOTOR_DEVICE=cpu
       - MOTOR_PRELOAD=1
       - HF_HUB_OFFLINE=1
+      - DATABASE_URL=${DATABASE_URL:-}
     restart: unless-stopped
 
   frontend:
