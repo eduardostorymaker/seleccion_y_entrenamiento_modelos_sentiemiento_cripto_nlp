@@ -26,6 +26,7 @@ __pycache__/
 **/modelo_exportado_*/
 **/modelo_exportado_*.zip
 proyecto_sentimiento_cripto/motor/modelos/
+backend/motor/modelos/
 
 # Extensiones binarias de pesos de modelos ML/DL
 *.safetensors
@@ -41,6 +42,11 @@ proyecto_sentimiento_cripto/motor/modelos/
 .cache/
 wandb/
 mlruns/
+
+# === Frontend Next.js ===
+frontend/node_modules/
+frontend/.next/
+frontend/out/
 
 # === Sistema operativo e IDEs ===
 .DS_Store

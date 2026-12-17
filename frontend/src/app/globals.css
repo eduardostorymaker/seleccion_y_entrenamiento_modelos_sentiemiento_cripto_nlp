@@ -1,0 +1,50 @@
+@import "tailwindcss";
+
+/* === MARKET PULSE COLOR PALETTE ===
+   Midnight Navy : #1D2F49
+   Electric Aqua : #5BC8C4 (Bullish / Positivo)
+   Coral Pulse   : #F07868 (Bearish / Negativo)
+   Golden Signal : #D9A94F (Neutral / Señal)
+*/
+
+:root,
+[data-theme="oficina"] {
+  --mp-navy: #1d2f49;
+  --mp-aqua: #5bc8c4;
+  --mp-coral: #f07868;
+  --mp-gold: #d9a94f;
+
+  --mp-bg: #0f1928;
+  --mp-bg-grad: radial-gradient(circle at top right, #1d2f49 0%, #0f1928 58%);
+  --mp-surface: #162438;
+  --mp-surface-alt: #1d2f49;
+  --mp-border: #2a4060;
+  --mp-text: #eef4fb;
+  --mp-muted: #96abc7;
+  --mp-chart-grid: rgba(150, 171, 199, 0.12);
+}
+
+[data-theme="sol"] {
+  --mp-navy: #1d2f49;
+  --mp-aqua: #2ea7a2;
+  --mp-coral: #e05d4b;
+  --mp-gold: #c28f2c;
+
+  --mp-bg: #f4f7fb;
+  --mp-bg-grad: radial-gradient(circle at top right, #e3f5f4 0%, #f8f6f0 48%, #f4f7fb 100%);
+  --mp-surface: #ffffff;
+  --mp-surface-alt: #eef3f9;
+  --mp-border: #d5e0ee;
+  --mp-text: #1d2f49;
+  --mp-muted: #556b89;
+  --mp-chart-grid: rgba(29, 47, 73, 0.08);
+}
+
+html,
+body {
+  background: var(--mp-bg-grad);
+  background-color: var(--mp-bg);
+  color: var(--mp-text);
+  min-height: 100vh;
+  transition: background-color 0.25s ease, color 0.25s ease;
+}

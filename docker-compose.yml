@@ -1,0 +1,31 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: pulse-analytics-backend:latest
+    container_name: pulse-analytics-backend
+    ports:
+      - "8000:8000"
+    environment:
+      - PORT=8000
+      - MOTOR_DEVICE=cpu
+      - MOTOR_PRELOAD=1
+      - HF_HUB_OFFLINE=1
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:8000
+    image: pulse-analytics-frontend:latest
+    container_name: pulse-analytics-frontend
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+    depends_on:
+      - backend
+    restart: unless-stopped

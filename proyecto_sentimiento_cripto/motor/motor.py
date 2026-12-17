@@ -51,7 +51,16 @@ MAPA_FINBERT = {"negative": 0, "neutral": 1, "positive": 2}
 # Pesos calibrados en fold == -1 para ProsusAI/finbert (Opción 4.1)
 PESOS_FINBERT_NEGOCIO = np.array([1.75, 0.6, 0.75], dtype=float)
 
-# Heurística ligera para detectar español si el usuario no especifica idioma
+# Detector de idioma: usa `langid` acotado a ['es', 'en'] (100% offline y determinista)
+# con respaldo regex si la librería no estuviera instalada.
+try:
+    from langid.langid import LanguageIdentifier, model as _LANGID_MODEL
+
+    _LANGID_IDENTIFIER = LanguageIdentifier.from_modelstring(_LANGID_MODEL, norm_probs=True)
+    _LANGID_IDENTIFIER.set_languages(["es", "en"])
+except Exception:
+    _LANGID_IDENTIFIER = None
+
 _PATRON_ES = re.compile(
     r"[áéíóúñ¿¡]|\b(el|la|los|las|del|al|para|por|con|tras|según|hoy|precio|cotización|cae|sube|rompe|frente|hacia|sobre|criptomonedas)\b",
     flags=re.IGNORECASE,
@@ -69,8 +78,37 @@ def _normalizar_ponderadas(probs: np.ndarray, pesos: np.ndarray) -> np.ndarray:
     return ajustadas / ajustadas.sum(axis=-1, keepdims=True)
 
 
+# Extractor NER ligero para criptoactivos objetivo (BTC, ETH, SOL) con protección contra homónimos de 'sol'
+_PATRON_BTC = re.compile(r"\b(bitcoin|btc|xbt)\b", flags=re.IGNORECASE)
+_PATRON_ETH = re.compile(r"\b(ethereum|ether|eth)\b", flags=re.IGNORECASE)
+_PATRON_SOL_EXPLICITO = re.compile(r"\bsolana\b", flags=re.IGNORECASE)
+_PATRON_SOL_TICKER = re.compile(r"(?:\$SOL\b|\bSOL(?:/USD|/USDT|/BTC|/MXN)?\b)")
+_PATRON_CONTEXTO_CRIPTO = re.compile(
+    r"\b(cripto|crypto|token|blockchain|etf|defi|altcoin|memecoin|binance|coinbase|exchange|usdt|wallet|rally|bajista|alcista|mercado|precio|cotización|bitcoin|btc|ethereum|eth)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def extraer_activos_ner(texto: str) -> list[str]:
+    """Detecta qué criptomonedas objetivo (BTC, ETH, SOL) aparecen en el titular."""
+    activos: list[str] = []
+    if _PATRON_BTC.search(texto):
+        activos.append("BTC")
+    if _PATRON_ETH.search(texto):
+        activos.append("ETH")
+    if _PATRON_SOL_EXPLICITO.search(texto) or (
+        _PATRON_SOL_TICKER.search(texto) and _PATRON_CONTEXTO_CRIPTO.search(texto)
+    ):
+        activos.append("SOL")
+    return activos
+
+
 def detectar_idioma(texto: str) -> str:
-    """Detecta de forma rápida si un titular está en español ('es') o inglés ('en')."""
+    """Detecta si un titular está en español ('es') o inglés ('en') usando langid (offline)."""
+    if _LANGID_IDENTIFIER is not None and texto.strip():
+        lang, _ = _LANGID_IDENTIFIER.classify(texto)
+        if lang in ("es", "en"):
+            return lang
     return "es" if _PATRON_ES.search(texto) else "en"
 
 
@@ -81,6 +119,7 @@ class MotorSentimientoCripto:
         self,
         modelos_dir: Path | str | None = None,
         device: str = "auto",
+        precargar_traductor: bool = True,
     ) -> None:
         self.modelos_dir = (
             Path(modelos_dir) if modelos_dir else Path(__file__).resolve().parent / "modelos"
@@ -89,6 +128,9 @@ class MotorSentimientoCripto:
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         else:
             self.device = torch.device(device)
+        if self.device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
 
         self.dir_xlm = self.modelos_dir / "xlm_roberta_ft"
         self.dir_mdeberta = self.modelos_dir / "mdeberta_v3_ft"
@@ -134,9 +176,16 @@ class MotorSentimientoCripto:
             for k, v in self.mod_finbert.config.id2label.items()
         }
 
-        # 4) Traductor local es -> en (carga diferida al primer titular en español)
+        # 4) Traductor local es -> en (precargado por defecto para evitar lag en el primer titular ES)
         self._tok_opus = None
         self._mod_opus = None
+        if precargar_traductor:
+            self._tok_opus = AutoTokenizer.from_pretrained(str(self.dir_opus), local_files_only=True)
+            self._mod_opus = (
+                AutoModelForSeq2SeqLM.from_pretrained(str(self.dir_opus), local_files_only=True)
+                .to(self.device)
+                .eval()
+            )
 
     def _traducir_es_a_en(self, textos_es: list[str]) -> list[str]:
         if not textos_es:
@@ -238,8 +287,11 @@ class MotorSentimientoCripto:
 
             for i in range(len(lote)):
                 idx_gan = int(np.argmax(p_ens[i]))
+                activos_ner = extraer_activos_ner(textos[i])
                 salidas.append({
                     "activo_objetivo": activos[i],
+                    "activos_detectados": activos_ner,
+                    "relevante_al_activo": activos[i] in activos_ner,
                     "idioma_detectado": idiomas[i],
                     "sentimiento": CLASES_ORDEN[idx_gan],
                     "confianza": round(float(p_ens[i, idx_gan]), 4),
@@ -271,6 +323,29 @@ class MotorSentimientoCripto:
         return self.predecir_lote(
             [{"texto": texto, "activo_objetivo": activo_objetivo, "idioma": idioma}]
         )[0]
+
+    def predecir_auto(self, texto: str, idioma: str | None = None) -> dict:
+        """Detecta automáticamente las criptos con NER (0, 1, 2 o 3) y evalúa cada una."""
+        txt = str(texto).strip()
+        lang = idioma.strip().lower() if idioma else detectar_idioma(txt)
+        activos = extraer_activos_ner(txt)
+        if not activos:
+            return {
+                "texto": txt,
+                "idioma_detectado": lang,
+                "activos_detectados": [],
+                "relevante": False,
+                "resultados": [],
+            }
+        registros = [{"texto": txt, "activo_objetivo": act, "idioma": lang} for act in activos]
+        resultados = self.predecir_lote(registros, batch_size=len(registros))
+        return {
+            "texto": txt,
+            "idioma_detectado": lang,
+            "activos_detectados": activos,
+            "relevante": True,
+            "resultados": resultados,
+        }
 
 
 def _cli() -> None:

@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+scripts/
+data/*_raw.csv
+data/*.csv
+data/noticias_google_news.parquet
+data/noticias_google_news_clasificadas.parquet
+.env
+README.md
