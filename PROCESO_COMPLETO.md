@@ -11,11 +11,24 @@ El objetivo del proyecto es clasificar el sentimiento financiero de titulares de
 - `neu` (neutral / informativo / cotización / pregunta abierta)
 - `neg` (bajista / caída / hack / salidas de ETFs / riesgo regulatorio)
 
-### Dataset oficial de benchmark (`dataset/dataset_sentimiento.csv`)
-- **Total:** `1,335` titulares etiquetados (`BTC: 446`, `ETH: 445`, `SOL: 444`), balanceados en idioma (`EN` y `ES`) e incluyendo titulares **multi-activo** (donde aparecen 2 o más criptos en el mismo titular, a veces con polaridades opuestas).
+### Dataset oficial de benchmark y Hallazgos del EDA (`dataset/dataset_sentimiento.csv`)
+- **Estructura y calidad:** `1,335` titulares etiquetados (`1,333` `duplicate_group` únicos), `0` nulos en texto y etiquetas (`59` NaN en `multi_activo` concentrados únicamente en `fold == -1`).
+- **Equilibrio por activo e idioma:**
+  - Activos: `BTC: 446 (33.4%)`, `ETH: 445 (33.3%)`, `SOL: 444 (33.3%)`.
+  - Idiomas: `es: 678 (50.8%)`, `en: 657 (49.2%)`.
+  - Clases (`accepted`): `pos: 490 (36.7%)`, `neu: 465 (34.8%)`, `neg: 380 (28.5%)` (clase minoritaria crítica).
+- **Longitudes y fenómeno multi-activo:**
+  - Titulares ultra-cortos: media **`13.5` palabras** (mediana `13`, p95 `21`, máx `44`; español `14.4` pal. vs inglés `12.4` pal.; `neg` `14.5` pal. > `pos` `13.3` > `neu` `12.8`).
+  - **Multi-activo (`17.2%`):** `230` registros (`49` en test) mencionan ≥2 criptos en el mismo titular (`39.6%` NEU, `32.6%` NEG, `27.8%` POS).
+- **Señales lingüísticas que guiaron la ingeniería de features:**
+  - **Años objetivo (`2024–2029`, `13.9%`):** `53.2%` son `NEU` (proyecciones) → token `_YEAR_`.
+  - **Signo de pregunta (`?`, `18.5%`):** `51.4%` son `NEU` (especulación) → token `_QMARK_`.
+  - **Porcentajes (`%`, `12.6%`):** `83.9%` direccionales (`47.0%` POS / `36.9%` NEG) → token `_PCT_`.
+  - **Precios USD (`$`, `28.1%`):** `75.5%` direccionales (`40.8%` POS / `34.7%` NEG) → token `_PRICE_`.
+  - **Términos de riesgo/hack (`7.4%`):** `50.5%` `NEG` → prohibido eliminar negaciones (`no`, `sin`, `not`).
 - **Partición estricta sin fuga de datos (*Zero Leakage*):**
-  - **Pool de entrenamiento y calibración (`fold == -1`):** `1,105` filas, divididas internamente mediante `StratifiedGroupKFold` agrupando por `duplicate_group` para evitar que titulares similares aparezcan a la vez en train y validación.
-  - **Conjunto de prueba oficial (`fold >= 0`):** `230` filas (`113 EN`, `117 ES`, `49 multi_activo=True`), completamente aisladas durante todo el entrenamiento, selección de hiperparámetros y calibración de umbrales.
+  - **Pool de entrenamiento y calibración (`fold == -1`):** `1,105` filas (`412 pos`, `370 neu`, `323 neg`), divididas internamente mediante `StratifiedGroupKFold` agrupando por `duplicate_group`.
+  - **Conjunto de prueba oficial (`fold >= 0` — folds `0`, `1` y `2`):** `230` filas (`78 pos`, `95 neu`, `57 neg`; `113 EN`, `117 ES`, `49 multi_activo=True`), completamente aisladas durante todo el entrenamiento, selección de hiperparámetros y calibración de umbrales.
 
 ---
 
@@ -153,16 +166,16 @@ Para evaluar si la combinación de modelos locales/offline podía acercarse o ig
 
 ```mermaid
 flowchart LR
-    GN["Google News RSS (2 años: 10,794 tit.)"] --> NER["Filtro NER Multi-Activo + langid"]
-    NER -->|"Descarta 2,579 ruido / Expande 971 multi"| GPU["Motor Ensemble Offline (RTX 4060)"]
-    GPU --> PQ_N["noticias_google_news_ner.parquet (7,601 reg.)"]
-    BIN["Binance API Pública (2 años OHLCV)"] --> PQ_P["precios_usdt_1m/1h.parquet (56,883 velas)"]
+    GN["Google News RSS (Histórico + Incremental)"] --> NER["Filtro NER Multi-Activo + langid"]
+    NER -->|"UPSERT estado='pendiente'"| DB[("Cloud SQL PostgreSQL 18\nnoticias · precios_usdt\nsync_estado · sync_historial")]
+    BIN["Binance API Pública (1h / 1m OHLCV)"] -->|"UPSERT"| DB
 
-    PQ_N --> API["Backend FastAPI (Docker :8000 / Cloud Run)"]
-    PQ_P --> API
-    MOTOR["backend/motor/ (4 modelos locales 2.81 GB)"] --> API
+    MOTOR["backend/motor/ (4 modelos locales 2.81 GB)"] --> API["Backend FastAPI\n(Cloud Run / Docker :8000)"]
+    DB <-->|"Unix Socket /cloudsql/... (GCP)\npsycopg_pool + .env (Local)"| API
 
-    API -->|"REST JSON + CORS"| FE["Frontend Next.js 15 + Tailwind + shadcn/ui (Docker :3000)"]
+    API -->|"GET /api/v1/dashboard (1 req / 2 SQL)"| FE["Frontend Pulse Analytics\nNext.js 15 + Tailwind + shadcn/ui"]
+    API <-->|"/api/v1/sync/* (Ingesta + Batch)"| BO["Módulo /backoffice\n(Actualización + Análisis + Tiempos)"]
+    FE --- BO
 ```
 
 ### 6.1 Motor de Inferencia 100% Offline (`backend/motor/`)
@@ -173,33 +186,80 @@ flowchart LR
   - `1–3` criptos detectadas → evalúa cada moneda en un solo lote devolviendo veredictos independientes.
 - **Rendimiento real medido:**
   - **GPU (RTX 4060 8 GB, `torch 2.11.0+cu128`, TF32):** **9,306 inferencias en 173.5 s** (**53.6 tit/s**, `18.6 ms/titular`; en tiempo real `42.5 ms` EN multi-activo y `156.4 ms` ES).
-  - **CPU (Docker):** carga inicial + warm-up en **12.17 s**, inferencia individual ~`0.5 s`.
+  - **CPU (Docker / Backoffice batch real):** carga inicial + warm-up en **12.17 s**; lote real de **112 noticias analizadas en 10.76 s** (**`86.0 ms/noticia`**, ~`11.6 tit/s`, `4.6×` más lento que GPU pero totalmente viable en Cloud Run sin GPU).
 
-### 6.2 Backend FastAPI (`backend/app/`)
-- **Precarga y warm-up (`lifespan`):** al arrancar `uvicorn`, precarga los 4 modelos y corre 1 inferencia en español para dejar calientes los pesos/kernels antes de la primera petición.
-- **Proveedores desacoplados:**
-  - `data_provider.py`: lee `noticias_google_news_ner.parquet` (`7,601` noticias limpias de `2024-12-26` a `2026-12-16`) y segmenta en ventanas (`1m`, `5m`, `15m`, `30m`, `1h`, `5h`, `12h`, `1d`, `1M`, `3M`, `6M`, `1Y`, `2Y`, `custom`).
-  - `price_provider.py`: lee `precios_usdt_1m.parquet` (intradía) y `precios_usdt_1h.parquet` (hasta 2 años) con resampleo automático para gráficas fluidas.
+### 6.2 Base de Datos PostgreSQL en Cloud SQL y Migración (`backend/db/`)
+Para pasar de archivos estáticos Parquet a una plataforma viva con actualización incremental y trazabilidad, se diseñó e implementó una base de datos **PostgreSQL 18 en Google Cloud SQL** (`pulse_analytics`) con 4 tablas ([`backend/db/schema.sql`](backend/db/schema.sql)):
+1. **`noticias`:** almacena cada par `(titular, activo_objetivo)` con clave de unicidad `UNIQUE (activo_objetivo, dedup_hash)` (SHA-256 determinista) para `ON CONFLICT DO NOTHING`, máquina de estados `estado_analisis IN ('pendiente', 'analizado', 'error')`, probabilidades, votos individuales (`voto_finbert`, `voto_xlm`, `voto_mdeberta`), `inference_ms` e **índices parciales** separados para dashboard (`WHERE estado_analisis = 'analizado'`) y cola pendiente (`WHERE estado_analisis = 'pendiente'`).
+2. **`precios_usdt`:** velas OHLCV de Binance (`1h` y `1m`) con clave compuesta `PRIMARY KEY (activo_objetivo, intervalo_base, timestamp_utc)` para UPSERT incremental.
+3. **`sync_estado`:** tabla de punteros (*watermarks*) con `ultima_fecha_datos_utc` por proceso (`google_news_BTC/ETH/SOL`, `binance_1h`, `binance_1m`, `ensemble_batch`) para consultar Google News desde la última fecha **inclusive** hasta hoy.
+4. **`sync_historial`:** bitácora auditable de cada operación (`ingesta_noticias`, `ingesta_precios`, `analisis_ensemble`) con ventana consultada, conteos (`leidos`, `insertados`, `actualizados`, `duplicados`, `errores`), `duracion_ms` y `detalle` en JSONB.
+
+- **Migración idempotente ([`backend/scripts/migrar_parquet_a_postgres.py`](backend/scripts/migrar_parquet_a_postgres.py)):** cargó `7,601` noticias históricas analizadas + `56,883` velas OHLCV (`52,560` de `1h` + `4,323` de `1m`) e inicializó los punteros en `sync_estado`.
+- **Arquitectura dual sin cambios de código:**
+  - Si `DATABASE_URL` está definida → activa **`PostgresNewsProvider`**, **`PostgresPriceProvider`** y **`PostgresSyncService`** con `psycopg_pool`.
+  - Si `DATABASE_URL` está vacía → respaldo automático a los Parquets locales.
+  - En **Docker local** se configura vía `.env` (ignorado en `.gitignore`, plantilla en `.env.example`); en **GCP Cloud Run** se conecta por **Unix Socket interno** (`--add-cloudsql-instances` → `/cloudsql/PROJECT:REGION:INSTANCE`) sin exponer IPs ni abrir firewalls.
+
+### 6.3 Backend FastAPI y Optimización de Consultas (`backend/app/`)
+- **Precarga y warm-up (`lifespan`):** al arrancar `uvicorn`, precarga los 4 modelos offline y corre 1 inferencia en español; al apagar, cierra el pool de PostgreSQL limpiamente.
+- **Optimización crítica de latencia (`GET /api/v1/dashboard`):**
+  - Originalmente el dashboard hacía **5 peticiones HTTP** y ~**24 queries SQL** por clic (descargando textos completos para contar en Python y repitiendo consultas de precios).
+  - Se creó el endpoint unificado `GET /api/v1/dashboard` respaldado por `resumen_por_activos` (**1 sola query SQL `GROUP BY activo_objetivo, sentimiento`**) y `consultar_precios_multi` (**1 sola query SQL `WHERE activo_objetivo = ANY(...)`** con detección automática de cobertura `1m` vs `1h` y respaldo garantizado de ≥2 velas), reduciendo todo el refresco del dashboard a **1 petición HTTP y 2 queries SQL**.
 - **Endpoints principales:**
-  - `GET /health` — estado del servicio, dispositivo y cobertura del dataset.
-  - `GET /api/v1/semaforo` — velocímetros (`BTC`, `ETH`, `SOL`) + precios USDT + `tiempo_ms`.
-  - `GET /api/v1/precios` — serie OHLCV en USDT desde Parquet.
-  - `GET /api/v1/feed/segmento` — resumen, serie temporal por buckets y noticias paginadas con `url` y `activos_detectados`.
-  - `POST /api/v1/predict` y `POST /api/v1/predict/auto` — inferencia en vivo con `tiempo_ms`, `dispositivo`, probabilidades y votos auditables por modelo.
+  - `GET /health` — estado del servicio, `fuente_datos` (`postgresql`/`parquet`), dispositivo y cobertura del dataset.
+  - `GET /api/v1/dashboard` — respuesta unificada de velocímetros (`BTC`, `ETH`, `SOL`) + series OHLCV + `tiempo_ms`.
+  - `GET /api/v1/semaforo`, `GET /api/v1/precios`, `GET /api/v1/feed/segmento` — endpoints individuales para modales y consultas filtradas.
+  - `POST /api/v1/predict` y `POST /api/v1/predict/auto` — inferencia en vivo con `tiempo_ms`, `dispositivo`, probabilidades y votos auditables.
+  - `GET /api/v1/sync/status` — estado de pendientes/analizadas, `sync_estado` y últimas 10 ejecuciones de `sync_historial`.
+  - `POST /api/v1/sync/actualizar-noticias` — consulta Google News RSS desde la última fecha registrada *(inclusive)* + velas nuevas de Binance con UPSERT.
+  - `POST /api/v1/sync/analizar-pendientes` — ejecuta el motor Ensemble por lotes configurables (`25`–`300`) sobre las noticias `pendiente` y actualiza su estado en PostgreSQL.
 
-### 6.3 Frontend — Pulse Analytics (`frontend/`)
+### 6.4 Frontend — Pulse Analytics y Módulo `/backoffice` (`frontend/`)
 - **Stack:** Next.js 15 (App Router, `output: "standalone"`), TypeScript, Tailwind CSS v4, componentes **shadcn/ui** (`Card`, `Button`, `Badge`) y **Recharts**.
-- **Identidad visual y temas:**
+- **Identidad visual, temas y spinner de carga:**
   - Paleta oficial: Midnight Navy (`#1D2F49`), Electric Aqua (`#5BC8C4`), Coral Pulse (`#F07868`), Golden Signal (`#D9A94F`).
   - **Tema Oficina (Dark)** y **Tema Sol (Light / Playa)** con logos y personajes animados optimizados a **WebP** (~94% menos peso: de `17.8 MB` → `1.04 MB`) + banner de video `video_portada.mp4`.
-- **Visualización y UX:**
-  - **3 filas verticales (`BTC`, `ETH`, `SOL`):** a la izquierda, **Velocímetro SVG 180°** (con mapeo angular por zonas alineado exactamente a los umbrales de negocio) + personaje animado; a la derecha, su **gráfica de precio USDT** desde Parquet.
-  - **Modales interactivos por cripto:** `Sentimiento por segmento` (barras apiladas), `Diferencia de sentimiento` (`Pos − Neg`, arriba en Aqua, eje X en Dorado, abajo en Coral) y `Ver noticias` (enlaces reales clicables y etiquetas `Multi-activo`).
-  - **Segmentador de tiempo UTC + Eventos históricos reales:** selector `Desde → Hasta` con botones directos para **`Hack Binance (28 Oct – 2 Nov 2026)`** (`BTC -5.06%`, los 3 en `BAJISTA`) y **`IA rompe criptografía (1 – 6 Dic 2026)`** (`BTC -22.12%`, `72/86` noticias negativas, índice `-0.77`, los 3 en `BAJISTA`).
-  - **Analizador en Vivo (`AUTO NER Multi-Activo`):** muestra latencia del modelo (`ms`), dispositivo (`CUDA`/`CPU`), aviso si el titular es irrelevante y votos de los 3 modelos, seguido de la **leyenda con fórmula y criterios**.
+  - **Spinner de marca ([`PulseLogoSpinner.tsx`](frontend/src/components/PulseLogoSpinner.tsx)):** doble anillo animado Aqua/Coral alrededor del logo oficial WebP, posicionado a la altura de la tarjeta superior (`BTC`) y dentro de los modales.
+- **Dashboard Principal (`/`):**
+  - **3 filas verticales (`BTC`, `ETH`, `SOL`):** **Velocímetro SVG 180°** + personaje animado a la izquierda y **gráfica de precio USDT** a la derecha, alimentados por `GET /api/v1/dashboard` con cancelación **`AbortController`** (elimina lag y *race conditions* al cambiar rápido de ventanas).
+  - **Modales interactivos por cripto:** `Sentimiento por segmento` (barras apiladas), `Diferencia de sentimiento` (`Pos − Neg`, arriba en Aqua, eje X en Dorado, abajo en Coral) y `Ver noticias` (enlaces con `rel="noopener noreferrer"` + `referrerPolicy="no-referrer"` y etiquetas `Multi-activo`).
+  - **Segmentador UTC + Eventos históricos reales:** controles de ventana (`1m`–`2Y`), badge **`Rango de fechas personalizado`** cuando aplica, botón **`Aplicar fechas manuales`** para rangos propios y accesos directos en la fila inferior para **`Hack Binance (28 Oct – 2 Nov 2026)`** (`BTC -5.06%`, los 3 en `BAJISTA`) e **`IA rompe criptografía (1 – 6 Dic 2026)`** (`BTC -22.12%`, `72/86` noticias negativas, índice `-0.77`, los 3 en `BAJISTA`).
+  - **Analizador en Vivo (`AUTO NER Multi-Activo`):** latencia del modelo (`ms`), dispositivo (`CUDA`/`CPU`), filtro de relevancia NER y votos de los 3 modelos + **leyenda con fórmula y umbrales**.
+- **Módulo `/backoffice` ([`BackofficePanel.tsx`](frontend/src/components/BackofficePanel.tsx)):**
+  - Accesible desde el botón **`Backoffice`** del header o directamente en `/backoffice`.
+  - **4 KPIs en vivo:** noticias analizadas, cola pendiente, última noticia registrada y latencia de consulta (`red + Cloud SQL`).
+  - **Acción 1 — Actualizar noticias:** checkbox para incluir velas Binance (`1h`/`1m`), cronómetro en vivo y reporte de leídas, nuevas (`pendiente`), duplicadas, velas, **tiempo servidor** y **tiempo total red + API**.
+  - **Acción 2 — Analizar pendientes con Ensemble:** selector de lote (`25`, `50`, `100`, `200`), cronómetro en vivo, 5 tarjetas separadas (`Analizadas`, `Restantes`, `POS`, `NEU`, `NEG`), dispositivo, **tiempo servidor**, **`ms / noticia`** y **tiempo total red + API**.
+  - **Tablas operativas en vivo:** `sync_estado` y `sync_historial` con la duración exacta de cada ejecución.
 
-### 6.4 Docker y Despliegue en Google Cloud Run (`GCP`)
-- **`backend/Dockerfile` (`3.03 GB` comprimida):** `python:3.12-slim` + PyTorch CPU + Parquet + modelos offline; escucha en `0.0.0.0:${PORT:-8000}`.
-- **`frontend/Dockerfile` (`82.3 MB` comprimida):** multi-stage `node:20-alpine` con Next.js standalone; escucha en `0.0.0.0:${PORT:-3000}`.
-- **`docker-compose.yml`:** orquestación local verificada (`http://localhost:3000` y `http://localhost:8000/docs`).
-- **`DEPLOY_GCP.md`:** guía lista con comandos `gcloud` para Artifact Registry y Cloud Run (`8 GiB RAM / 2 vCPU` para backend, `512 MiB / 1 vCPU` para frontend).
+### 6.5 Docker y Despliegue Productivo en Google Cloud Platform (`GCP`)
+- **`backend/Dockerfile` (`~3.03 GB`):** `python:3.12-slim` + PyTorch CPU + `psycopg[binary]`/`psycopg-pool` + esquema SQL + Parquets de respaldo + 4 modelos offline; escucha en `0.0.0.0:${PORT:-8000}`.
+- **`frontend/Dockerfile` (`~82.3 MB`):** multi-stage `node:20-alpine` con Next.js standalone; escucha en `0.0.0.0:${PORT:-3000}`.
+- **`docker-compose.yml`:** orquestación local con carga automática de `DATABASE_URL` desde `.env`.
+- **Arquitectura desplegada en GCP (`us-central1`):**
+  - **Artifact Registry:** imágenes `backend:latest` y `frontend:latest`.
+  - **Cloud SQL (PostgreSQL 18):** base de datos `pulse_analytics` conectada internamente a Cloud Run vía `--add-cloudsql-instances` (Unix Socket cifrado, sin depender de IPs).
+  - **Cloud Run:** `pulse-analytics-backend` (`8 GiB RAM`, `2 vCPU`, `min-instances=0`, `timeout=300`) y `pulse-analytics-frontend` (`512 MiB`, `1 vCPU`, `min-instances=0`).
+  - Guía completa paso a paso en Windows PowerShell en [`DEPLOY_GCP.md`](DEPLOY_GCP.md).
+
+---
+
+## 7. Limitaciones Identificadas, Trabajo Futuro y Entregables
+
+### 7.1 Limitaciones conocidas y líneas de mejora (Trabajo Futuro)
+1. **Detección explícita de sarcasmo e ironía:**
+   - El sistema actual opera sobre **titulares de prensa financiera (Google News)**, donde el lenguaje es literal y el sarcasmo es marginal (y los Transformers `XLM-RoBERTa` / `mDeBERTa-v3` mitigan casos leves por contexto).
+   - Al escalar a **comentarios de YouTube, X/Twitter o Reddit**, se propone incorporar un clasificador auxiliar de ironía/sarcasmo (p. ej. `twitter-roberta-base-irony` o equivalente multilingüe), degradar `POS` sospechosos de ironía a `NEU`/`NEG` bajo la regla conservadora y ampliar el dataset con ejemplos anotados de sarcasmo cripto.
+2. **Titulares multi-activo con polaridades opuestas (*ABSA contrastivo*):**
+   - Cuando un titular contiene dos criptos con conclusiones contrarias (*"BTC sube 8% mientras SOL cae 12%"*), `FinBERT` (agnóstico al activo) y la escasez de ejemplos contrastivos en Train pueden hacer que ambos activos reciban el mismo veredicto.
+   - Líneas de solución propuestas:
+     1. **Segmentación sintáctica por cláusula de contraste** (`mientras`, `pero`, `while`, `whereas`, `vs` + parser de dependencias *spaCy/Stanza*) previa al ensemble (mejora incluso a `FinBERT`).
+     2. ***Data Augmentation* contrastivo (*entity swapping*):** duplicar ejemplos intercambiando `BTC ↔ SOL` y sus etiquetas para forzar la atención al `query`.
+     3. **Marcadores de entidad + Atención Local (*LCF-ABSA*)** (`<target>BTC</target> ... <other>SOL</other>`).
+     4. **Formulación NLI (`mDeBERTa-v3-NLI`) o SLM local cuantizado 4-bit con LoRA** (`Qwen2.5-3B/7B` o `Llama-3.2-3B`) con salida JSON multi-aspecto en una sola pasada y costo \$0.
+
+### 7.2 Entregables del Proyecto
+- **Documentación técnica integral:** [`PROCESO_COMPLETO.md`](PROCESO_COMPLETO.md) y [`proyecto_sentimiento_cripto/analisis.md`](proyecto_sentimiento_cripto/analisis.md).
+- **Presentación ejecutiva y técnica (22 diapositivas):** [`Pulse_Analytics_Presentacion.pptx`](Pulse_Analytics_Presentacion.pptx) (incluye 4 diapositivas de EDA profundo con gráficos, tablas con todos los modelos y ganadores de las Opciones 1 a 6, motor offline, arquitectura full-stack/GCP y validación en crisis reales de 2026).
+- **Guía de despliegue Cloud Run:** [`DEPLOY_GCP.md`](DEPLOY_GCP.md).
